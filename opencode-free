@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+# opencode-free: runs OpenCode through a rotatable Cloudflare WARP egress.
+# Free usage limit hit -> plugin rotates WARP identity -> request retried.
+
+set -uo pipefail
+
+ROOT="${OPENCODE_FREE_HOME:-$HOME/.local/share/opencode-free}"
+PORT="${OPENCODE_FREE_PORT:-18080}"
+PROXY_URL="http://127.0.0.1:$PORT"
+ROTATE="$ROOT/rotate.sh"
+PIDFILE="$ROOT/run/usque.pid"
+ROTLOG="$ROOT/logs/rotate.log"
+PLUGLOG="$ROOT/logs/plugin.log"
+PLUGIN_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/opencode/plugins/opencode-free-rotate.ts"
+USQUE="$ROOT/bin/usque"
+
+usage() {
+  cat <<EOF
+opencode-free — OpenCode com cota infinita de modelos free
+
+uso:
+  opencode-free [args do opencode]   abre o OpenCode (TUI/run/etc) via WARP + auto-rotação
+  opencode-free rotate               força nova identidade WARP (novo IP) agora
+  opencode-free status               mostra estado do proxy, IP atual e rotações
+  opencode-free stop                 desliga o proxy WARP
+  opencode-free use-service          configura o serviço compartilhado do opencode (use com calma)
+  opencode-free unuse-service        remove o proxy do serviço compartilhado
+  opencode-free help                 esta ajuda
+
+exemplos:
+  opencode-free
+  opencode-free run --model opencode/deepseek-v4.1-flash-free "oi"
+  opencode-free ~/projetos/meu-app
+EOF
+}
+
+ensure_proxy() {
+  rm -f "$ROOT/run/manual-stop"
+  "$ROTATE" ensure --quiet >/dev/null 2>&1
+}
+
+# Curl already uses -x explicitly; strip proxy env so an inherited NO_PROXY=*
+# or similar can't bypass it.
+no_proxy_env() {
+  env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u NO_PROXY \
+      -u http_proxy -u https_proxy -u all_proxy -u no_proxy "$@"
+}
+
+pid_is_our_usque() {
+  local pid="$1" args
+  [ -n "$pid" ] || return 1
+  [ -r "/proc/$pid/cmdline" ] || return 1
+  args="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)"
+  [[ "$args" == "$USQUE "*"l4-http-proxy"*" -p $PORT "* ]]
+}
+
+show_status() {
+  local ip pid trace
+  trace="$(no_proxy_env curl -s --connect-timeout 2 --max-time 6 -x "$PROXY_URL" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null)"
+  ip="$(printf '%s\n' "$trace" | awk -F= '$1=="ip"{print $2; exit}')"
+  if [ -n "$ip" ]; then
+    echo "proxy:   ON  ($PROXY_URL)  warp_ip=$ip"
+  else
+    echo "proxy:   OFF ($PROXY_URL)"
+  fi
+  pid="$(cat "$PIDFILE" 2>/dev/null || true)"
+  if pid_is_our_usque "$pid"; then
+    echo "usque:   pid $pid"
+  else
+    echo "usque:   parado"
+  fi
+  if [ -f "$ROOT/warp/config.json" ]; then
+    echo "warp:    registrado"
+  else
+    echo "warp:    sem config (será registrado no próximo start)"
+  fi
+  if [ -f "$PLUGIN_FILE" ]; then
+    echo "plugin:  instalado"
+  else
+    echo "plugin:  AUSENTE ($PLUGIN_FILE)"
+  fi
+  echo "--- últimas rotações:"
+  tail -n 5 "$ROTLOG" 2>/dev/null || echo "(nenhuma)"
+  if [ -s "$PLUGLOG" ]; then
+    echo "--- últimas atividades do plugin:"
+    tail -n 5 "$PLUGLOG"
+  fi
+}
+
+service_set_env() {
+  opencode service set env "$1" "$2" >/dev/null || {
+    echo "[opencode-free] falhou: opencode service set env $1" >&2
+    exit 1
+  }
+}
+
+cmd="${1:-}"
+case "$cmd" in
+  help|-h|--help)
+    usage
+    exit 0
+    ;;
+  upgrade|update|uninstall|auth|models|plugin|mcp|service|stats|debug|api|session|serve|acp|machine|pair|reload|--version|-v|--completions)
+    exec opencode "$@"
+    ;;
+  rotate)
+    shift
+    exec "$ROTATE" rotate "$@"
+    ;;
+  status)
+    show_status
+    exit 0
+    ;;
+  stop)
+    shift
+    exec "$ROTATE" stop "$@"
+    ;;
+  use-service)
+    if ! ensure_proxy; then
+      echo "[opencode-free] não consegui subir o proxy WARP; abortando" >&2
+      exit 1
+    fi
+    service_set_env HTTP_PROXY "$PROXY_URL"
+    service_set_env HTTPS_PROXY "$PROXY_URL"
+    service_set_env NO_PROXY "127.0.0.1,localhost,::1"
+    service_set_env no_proxy "127.0.0.1,localhost,::1"
+    service_set_env OPENCODE_FREE_ROTATE "1"
+    service_set_env OPENCODE_FREE_PORT "$PORT"
+    opencode service start >/dev/null 2>&1 || true
+    echo "[opencode-free] serviço compartilhado configurado para usar $PROXY_URL"
+    echo "[opencode-free] o proxy precisa estar de pé: rode 'opencode-free status' ou abra via 'opencode-free'"
+    exit 0
+    ;;
+  unuse-service)
+    for var in HTTP_PROXY HTTPS_PROXY NO_PROXY no_proxy OPENCODE_FREE_ROTATE OPENCODE_FREE_PORT; do
+      opencode service unset env "$var" >/dev/null 2>&1 || true
+    done
+    opencode service start >/dev/null 2>&1 || true
+    echo "[opencode-free] proxy removido do serviço compartilhado"
+    exit 0
+    ;;
+esac
+
+if ! ensure_proxy; then
+  echo "[opencode-free] aviso: proxy WARP indisponível; abrindo sem rotação" >&2
+  exec opencode --standalone "$@"
+fi
+
+export HTTP_PROXY="$PROXY_URL"
+export HTTPS_PROXY="$PROXY_URL"
+export NO_PROXY="127.0.0.1,localhost,::1"
+export no_proxy="$NO_PROXY"
+export OPENCODE_FREE_ROTATE=1
+export OPENCODE_FREE_PORT="$PORT"
+export OPENCODE_FREE_HOME="$ROOT"
+
+exec opencode --standalone "$@"

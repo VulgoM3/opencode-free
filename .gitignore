@@ -1,0 +1,8 @@
+# runtime / credentials (never commit)
+warp/
+logs/
+run/
+bin/
+*.log
+*.bak
+*.new
